@@ -164,12 +164,15 @@ def main():
 
 def docker_checks():
     """Only where Docker runs: a container shows by name, and Stop stops the container, not Docker."""
-    if not _which("docker") or subprocess.run(["docker", "info"], capture_output=True).returncode:
-        print("skip Docker checks (Docker isn't running)"); return
+    ostype = subprocess.run(["docker", "info", "--format", "{{.OSType}}"], capture_output=True, text=True
+                            ).stdout.strip() if _which("docker") else ""
+    if ostype != "linux":  # not running, or Windows containers (GitHub's Windows runners)
+        print(f"skip Docker checks (Docker {'runs ' + ostype + ' containers' if ostype else 'is not running'})"); return
     port, name = free_port(), f"pd-smoke-{os.getpid()}"
     image = os.environ.get("NGINX_IMAGE", "nginx:alpine")
-    subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:80", image],
-                   check=True, capture_output=True)
+    r = subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:80", image],
+                       capture_output=True, text=True)
+    check("starts a test container", r.returncode == 0, r.stderr.strip())
     try:
         r = wait("container port", lambda: (row_for(port) or {}).get("container") and row_for(port))
         check("shows the Docker container", r["container"]["name"] == name, r)
