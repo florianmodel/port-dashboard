@@ -510,7 +510,12 @@ _PROBE_POOL = concurrent.futures.ThreadPoolExecutor(8)
 
 def snapshot():
     rows = listening()
-    pids = sorted({r["pid"] for r in rows})
+    containers = cached("docker", 10, docker_ports)
+    seen = {r["port"] for r in rows}
+    for port, c in containers.items():  # Linux: Docker's port proxy runs as root, so its socket has no visible owner
+        if port not in seen:
+            rows.append({"port": port, "pid": 0, "name": c["name"], "user": "", "addrs": []})
+    pids = sorted({r["pid"] for r in rows if r["pid"]})
     if IS_WIN:
         for p in list(_win_cache):
             if p not in pids: del _win_cache[p]
@@ -525,7 +530,6 @@ def snapshot():
     for port, fut in list(_probing.items()):
         if fut.done():
             _probe_cache[port] = (now, fut.result()); del _probing[port]
-    containers = cached("docker", 10, docker_ports)
     for r in rows:
         etime, command, started = cmds.get(r["pid"], ("", "", None))
         cwd = cwds.get(r["pid"], "")
@@ -565,17 +569,20 @@ def load_state():
     EXTRA_PROJECTS.update(s.get("projects", []))
 
 
+_SAVE_LOCK = threading.Lock()
+
 def save_state():
-    with LOCK:
-        s = {"version": __version__, "history": list(HISTORY.values()),
-             "launch": {k: [a[0], a[2]] for k, a in LAUNCH.items()},
-             "projects": sorted(EXTRA_PROJECTS)}
-    private_dir(APP_DIR)
-    tmp = STATE_FILE + ".tmp"
-    with private_file(tmp) as f:
-        json.dump(s, f)
-    os.replace(tmp, STATE_FILE)
-    _state.update(dirty=False, saved=time.time())
+    with _SAVE_LOCK:  # the collector and request handlers can save at the same time
+        with LOCK:
+            s = {"version": __version__, "history": list(HISTORY.values()),
+                 "launch": {k: [a[0], a[2]] for k, a in LAUNCH.items()},
+                 "projects": sorted(EXTRA_PROJECTS)}
+        private_dir(APP_DIR)
+        tmp = STATE_FILE + ".tmp"
+        with private_file(tmp) as f:
+            json.dump(s, f)
+        os.replace(tmp, STATE_FILE)
+        _state.update(dirty=False, saved=time.time())
 
 
 def prune(now):
@@ -820,6 +827,11 @@ def open_in(path, app):
 
 
 def details(pid, port, key):
+    if not pid:  # a container whose listening process we can't see
+        d = {"pid": 0, "ports": [port]}
+        try: d["headers"] = local_request(port, "HEAD")[1]
+        except Exception: pass
+        return d
     d = {"pid": pid, **proc_details(pid)}
     _, cwds = proc_info([pid])
     cwd = d["cwd"] = cwds.get(pid, "")
@@ -864,11 +876,11 @@ def stop(pid, force, port=None):
     if pid == os.getpid():
         return {"ok": False, "error": "That's this dashboard."}
     rows = listening()
-    if pid not in {r["pid"] for r in rows}:
-        return {"ok": False, "error": "Process is no longer listening."}
-    if port and any(r["pid"] == pid and r["port"] == port for r in rows):
+    if port and (not pid or any(r["pid"] == pid and r["port"] == port for r in rows)):
         res = stop_container(port, force)
         if res: return res
+    if not pid or pid not in {r["pid"] for r in rows}:
+        return {"ok": False, "error": "Process is no longer listening."}
     root = next((rp for rp, rec in LAUNCHED.items() if pid in rec["pids"]), None)
     if root: LAUNCHED[root]["stopped"] = True  # we started it: stop the whole group (npm, node, ...)
     err = kill_proc(pid, force, root)
@@ -987,7 +999,7 @@ function render(){
       ${r.title?`<div class="title">${esc(r.title)}</div>`:""}
       ${r.project&&r.project!=="/"?`<div class="mut wrap copy" title="${esc(r.cwd)}&#10;Click to copy" data-copy="${esc(r.cwd)}">📁 ${esc(r.project)}</div>`:""}
       <div class="cmd wrap copy" title="${esc(r.command)}&#10;Click to copy" data-copy="${esc(r.command)}">${esc(r.command)}</div>
-      <div class="mut">PID ${r.pid} · up ${esc(r.uptime)} · ${esc(r.addrs.join(", "))}</div>
+      <div class="mut">${r.pid?`PID ${r.pid} · up ${esc(r.uptime)} · ${esc(r.addrs.join(", "))}`:"Docker port (its process belongs to another user)"}</div>
       <div class="acts">${actions(r)}</div></div>`).join("")
     :`<div class="empty">Nothing matches.</div>`;
 }
@@ -1368,8 +1380,12 @@ def install(port):
             }, f)
         domain = f"gui/{os.getuid()}"
         subprocess.run(["launchctl", "bootout", f"{domain}/{MAC_LABEL}"], capture_output=True)
-        r = subprocess.run(["launchctl", "bootstrap", domain, MAC_PLIST], capture_output=True, text=True)
-        if r.returncode: sys.exit(f"launchctl failed: {r.stderr.strip()}")
+        for _ in range(20):  # bootout returns before launchd has removed the old agent
+            r = subprocess.run(["launchctl", "bootstrap", domain, MAC_PLIST], capture_output=True, text=True)
+            if not r.returncode: break
+            time.sleep(0.5)
+        else:
+            sys.exit(f"launchctl failed: {r.stderr.strip()}")
         where = MAC_PLIST
     elif IS_LINUX:
         if not shutil.which("systemctl"):
