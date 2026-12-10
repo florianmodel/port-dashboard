@@ -4,6 +4,11 @@ A small local web page that shows every server listening on your machine: what i
 
 One Python file, no dependencies. Works on macOS, Linux and Windows with Python 3.8 or newer.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img alt="port-dashboard showing six local servers as cards, including two Docker containers" src="docs/screenshot-light.png">
+</picture>
+
 ## Features
 
 - **Every listening TCP port** as a card: process, command, project folder, uptime, HTTP status and page title.
